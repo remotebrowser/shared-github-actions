@@ -139,6 +139,22 @@ inputs:
       edit fly.toml or change the app's autostart/autostop config.
     required: false
     default: "false"
+  schedule:
+    description: >
+      hourly, daily, weekly or monthly: run the app as a scheduled Machine,
+      such as a batch job, in place of a `flyctl deploy` release. `flyctl
+      deploy` ignores a Machine that `flyctl machine run --schedule` made, so
+      the action builds and pushes the image with `flyctl deploy --build-only
+      --push`, stages the secrets, and then updates each Machine of the app
+      that has a schedule with `flyctl machine update --skip-start`. When the
+      app has none, it makes one with `flyctl machine run --restart no`, which
+      also runs it once at once. The Machine settings come from fly-toml:
+      primary_region, the size and memory of the first [[vm]], the command of
+      its one [processes] entry, and [env]. The image tag is image-label, or
+      git-<commit> when that is empty. auto-start-machines is ignored, because
+      the schedule starts the Machine.
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -154,6 +170,17 @@ runs:
           echo "doppler-token is set but required inputs are missing: ${missing[*]}"
           exit 1
         fi
+
+    - name: Validate schedule
+      if: inputs.schedule != ''
+      shell: bash
+      env:
+        SCHEDULE: ${{ inputs.schedule }}
+      run: |
+        set -euo pipefail
+        # shellcheck source=_lib/scheduled-machine.sh
+        . "$GITHUB_ACTION_PATH/../_lib/scheduled-machine.sh"
+        check_schedule "$SCHEDULE"
 
     - name: Install doppler-export
       if: inputs.doppler-token != ''
@@ -298,17 +325,15 @@ runs:
         ENV_VARS: ${{ inputs.env }}
         IMAGE: ${{ inputs.image }}
         IMAGE_LABEL: ${{ inputs.image-label }}
+        SCHEDULE: ${{ inputs.schedule }}
+        APP_NAME: ${{ inputs.app-name }}
+        FLY_TOML: ${{ inputs.fly-toml }}
+        DOCKERFILE: ${{ inputs.dockerfile }}
       run: |
         set -euo pipefail
         if [ -z "${FLY_API_TOKEN:-}" ]; then
           echo "FLY_API_TOKEN missing — earlier resolution step must have failed." >&2
           exit 1
-        fi
-        strategy=bluegreen
-        volume_count=$(flyctl volumes list --app "${{ inputs.app-name }}" --json 2>/dev/null | jq 'length')
-        if [ "${volume_count:-0}" -gt 0 ]; then
-          echo "App has $volume_count volume(s) — using rolling strategy (bluegreen incompatible with volumes)."
-          strategy=rolling
         fi
         build_arg_flags=()
         if [ -n "$BUILD_ARGS" ]; then
@@ -335,6 +360,28 @@ runs:
             env_flags+=(--env "$line")
           done <<<"$ENV_VARS"
         fi
+        # A scheduled app gets no `flyctl deploy` release (see _lib/scheduled-machine.sh). Its
+        # image is built and pushed under a known tag, and then its Machine is updated or made.
+        if [ -n "$SCHEDULE" ]; then
+          image=$IMAGE
+          if [ -z "$image" ]; then
+            label=${IMAGE_LABEL:-git-$GITHUB_SHA}
+            flyctl deploy --app "$APP_NAME" --config "$FLY_TOML" --dockerfile "$DOCKERFILE" \
+              --local-only --build-only --push --image-label "$label" \
+              "${build_arg_flags[@]}" "${build_secret_flags[@]}"
+            image=registry.fly.io/$APP_NAME:$label
+          fi
+          # shellcheck source=_lib/scheduled-machine.sh
+          . "$GITHUB_ACTION_PATH/../_lib/scheduled-machine.sh"
+          deploy_scheduled_machine "$APP_NAME" "$FLY_TOML" "$image" "$SCHEDULE" "${env_flags[@]}"
+          exit 0
+        fi
+        strategy=bluegreen
+        volume_count=$(flyctl volumes list --app "${{ inputs.app-name }}" --json 2>/dev/null | jq 'length')
+        if [ "${volume_count:-0}" -gt 0 ]; then
+          echo "App has $volume_count volume(s) — using rolling strategy (bluegreen incompatible with volumes)."
+          strategy=rolling
+        fi
         # An `image` is deployed as-is: no Dockerfile, no build context, no push, so every
         # build-only flag is dropped rather than passed and ignored (flyctl rejects --dockerfile
         # alongside --image). Everything before this point already ran, which is the point — a
@@ -357,7 +404,7 @@ runs:
         flyctl deploy "${deploy_flags[@]}" "${env_flags[@]}"
 
     - name: Start machines
-      if: inputs.auto-start-machines == 'true'
+      if: inputs.auto-start-machines == 'true' && inputs.schedule == ''
       shell: bash
       env:
         APP_NAME: ${{ inputs.app-name }}
