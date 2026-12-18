@@ -142,6 +142,34 @@ To keep the app warm after a deploy, set `auto-start-machines: true`. Once the d
     auto-start-machines: true
 ```
 
+To deploy a batch job that runs on a schedule, set `schedule` to `hourly`, `daily`, `weekly` or `monthly`. `flyctl deploy` ignores a Machine that `flyctl machine run --schedule` made, and makes an unscheduled Machine in its place, so a scheduled app gets no `flyctl deploy` release. The action builds and pushes the image with `flyctl deploy --build-only --push` (tagged `image-label`, or `git-<sha>` when that is empty), stages the secrets as usual, and then:
+
+- updates each Machine of the app that has a schedule with `flyctl machine update --skip-start`, so a deploy does not start a run;
+- makes one with `flyctl machine run --restart no` when the app has none. A new Machine runs once at creation.
+
+A Machine reads the staged secrets of the app when it is updated or made, so the next run gets the new secrets, and a secret that the stale cleanup unset is gone. The Machine settings come from `fly-toml`: `primary_region` (for a new Machine), the `size` and `memory` of the first `[[vm]]`, the command of its one `[processes]` entry, and `[env]`. The action splits the command on spaces, so a command with a quote or a backslash is refused; put such a command in the `CMD` of the image. `auto-start-machines` is ignored, because the schedule starts the Machine:
+
+```yaml
+- uses: remotebrowser/shared-github-actions/deploy-fly@v1
+  with:
+    app-name: nightly-report
+    fly-toml: deploy/report.toml
+    schedule: daily
+    image-label: git-${{ github.sha }}
+```
+
+```toml
+app = "nightly-report"
+primary_region = "sjc"
+
+[processes]
+app = "python -m report.nightly"
+
+[[vm]]
+size = "shared-cpu-1x"
+memory = "512mb"
+```
+
 See `deploy-fly/action.yml` for the full input list.
 
 ### `test-on-fly`
